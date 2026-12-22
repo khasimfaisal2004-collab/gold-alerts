@@ -8,13 +8,10 @@ MAX_MOVE = 5.0     # GO only if price is within this many dollars of the cross p
 
 def verdict(sell, closed, price, latest, fast, slow):
     age = (datetime.now(timezone.utc) - closed).total_seconds() / 60
-    if (fast < slow) != sell:
-        return "NO GO: the EMAs have crossed back"
-    if age > MAX_AGE_MIN:
-        return "NO GO: the cross is too old"
-    if abs(latest - price) > MAX_MOVE:
-        return "NO GO: price has moved too far"
-    return f"GO {'SELL' if sell else 'BUY'}: check the chart before entering"
+    side = "SELL" if sell else "BUY"
+    if (fast < slow) == sell and age <= MAX_AGE_MIN and abs(latest - price) <= MAX_MOVE:
+        return f"{side} SETUP IN PLAY"
+    return f"{side} SETUP HAS PLAYED"
 
 def send(text):
     url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_TOKEN']}/sendMessage"
@@ -49,7 +46,7 @@ def main():
     fast, slow = ema(closes, 9), ema(closes, 20)
 
     if os.environ.get("TEST") == "true":
-        msg = f"Test OK. Last closed gold price {closes[-1]:.2f}, 9 EMA {fast[-1]:.2f}, 20 EMA {slow[-1]:.2f}"
+        msg = f"Gold status. Price {closes[-1]:.2f}"
         for i in range(len(rows) - 1, 20, -1):  # newest first
             sell = fast[i - 1] >= slow[i - 1] and fast[i] < slow[i]
             buy = fast[i - 1] <= slow[i - 1] and fast[i] > slow[i]
@@ -57,7 +54,7 @@ def main():
                 closed, price = rows[i]
                 local = closed + timedelta(hours=3)  # Kenya time
                 hours = (datetime.now(timezone.utc) - closed).total_seconds() / 3600
-                msg += (f"\n\nLast cross: {'SELL' if sell else 'BUY'} at {price:.2f}\n"
+                msg += (f"\n\nLast setup level: {price:.2f}\n"
                         f"{local:%a %H:%M} Kenya time ({hours:.1f} hours ago)\n"
                         f"Price has moved {closes[-1] - price:+.2f} since\n"
                         + verdict(sell, closed, price, closes[-1], fast[-1], slow[-1]))
@@ -73,8 +70,8 @@ def main():
         stamp = closed.isoformat()
         age = datetime.now(timezone.utc) - closed
         if (sell or buy) and stamp > last_sent and age < timedelta(hours=2):
-            send(f"{'SELL' if sell else 'BUY'} cross XAUUSD 30M\nPrice at close: {price:.2f}\n"
-                 f"Candle closed {closed:%H:%M} UTC ({int(age.total_seconds() // 60)} min ago)\n"
+            send(f"XAUUSD\nLevel: {price:.2f}\n"
+                 f"Time {closed + timedelta(hours=3):%H:%M} Kenya ({int(age.total_seconds() // 60)} min ago)\n"
                  + verdict(sell, closed, price, closes[-1], fast[-1], slow[-1]))
             STATE.write_text(stamp)
             last_sent = stamp
