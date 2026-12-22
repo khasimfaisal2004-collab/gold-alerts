@@ -1,4 +1,4 @@
-"""Telegram alert when the 9 EMA crosses the 20 EMA on closed 30M gold candles."""
+"""Telegram alert when the 9 EMA crosses the 20 EMA on closed 1H gold candles."""
 import json, os, pathlib, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -25,7 +25,7 @@ def ema(values, length):
     return out
 
 def candles():
-    q = urllib.parse.urlencode({"symbol": "XAU/USD", "interval": "30min", "outputsize": 300,
+    q = urllib.parse.urlencode({"symbol": "XAU/USD", "interval": "1h", "outputsize": 300,
                                 "timezone": "UTC", "order": "ASC", "apikey": os.environ["TWELVE_KEY"]})
     with urllib.request.urlopen("https://api.twelvedata.com/time_series?" + q, timeout=30) as r:
         data = json.load(r)
@@ -35,7 +35,7 @@ def candles():
     rows = []
     for c in data["values"]:
         opened = datetime.strptime(c["datetime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-        closed = opened + timedelta(minutes=30)
+        closed = opened + timedelta(hours=1)
         if closed <= now:  # ignore the candle still forming
             rows.append((closed, float(c["close"])))
     return rows
