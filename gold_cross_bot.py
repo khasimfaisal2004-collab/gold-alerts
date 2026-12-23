@@ -6,6 +6,7 @@ STATE = pathlib.Path("last_signal.txt")
 SL = 15.0     # 150 pips
 TP = 30.0     # 300 pips
 NEAR = 1.0    # "close enough" to the entry line (10 pips)
+ENGULF_BARS = 2  # engulfing candle may be this many candles before or after the cross
 KENYA = timedelta(hours=3)
 HOUR = timedelta(hours=1)
 
@@ -21,7 +22,7 @@ def ema(values, length):
     return out
 
 def candles():
-    """(close time, high, low, close); the last one may still be forming."""
+    """(close time, high, low, close, open); the last one may still be forming."""
     q = urllib.parse.urlencode({"symbol": "XAU/USD", "interval": "1h", "outputsize": 300,
                                 "timezone": "UTC", "order": "ASC", "apikey": os.environ["TWELVE_KEY"]})
     with urllib.request.urlopen("https://api.twelvedata.com/time_series?" + q, timeout=30) as r:
@@ -31,10 +32,24 @@ def candles():
     rows = []
     for c in data["values"]:
         opened = datetime.strptime(c["datetime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-        rows.append((opened + HOUR, float(c["high"]), float(c["low"]), float(c["close"])))
+        rows.append((opened + HOUR, float(c["high"]), float(c["low"]), float(c["close"]), float(c["open"])))
     return rows
 
-def latest_setup(rows, now):
+def engulfing(prev, cur, sell):
+    """Candle body swallows the opposite-coloured body before it."""
+    po, pc, o, c = prev[4], prev[3], cur[4], cur[3]
+    if sell:
+        return pc > po and c < o and o >= pc and c < po
+    return pc < po and c > o and o <= pc and c > po
+
+def news_blocks(releases, now, cross_time):
+    """On a news day: nothing before the release, and the cross must come after it."""
+    today = [t for t, _ in releases or [] if (t.astimezone(timezone.utc) + KENYA).date() == (now + KENYA).date()]
+    if not today:
+        return False
+    return any(t > now for t in today) or cross_time <= max(today)
+
+def latest_setup(rows, now, releases):
     closed = [r for r in rows if r[0] <= now]
     closes = [r[3] for r in closed]
     fast, slow = ema(closes, 9), ema(closes, 20)
@@ -44,10 +59,18 @@ def latest_setup(rows, now):
             break
     else:
         return None
-    setup = {"time": closed[i][0], "sell": sell, "entry": fast[-1], "reached": None, "now": rows[-1][3]}
-    for j in range(i + 1, len(rows)):  # first pullback to the 9 EMA after the cross
+    if news_blocks(releases, now, closed[i][0]):
+        return None
+    near = [k for k in range(i - ENGULF_BARS, min(i + ENGULF_BARS + 1, len(closed)))
+            if engulfing(closed[k - 1], closed[k], sell)
+            and not news_blocks(releases, now, closed[k][0])]  # news days: it must come after the release too
+    if not near:
+        return None
+    start = i if near[0] <= i else near[0]  # candle where both conditions are met
+    setup = {"time": closed[start][0], "sell": sell, "entry": fast[-1], "reached": None, "now": rows[-1][3]}
+    for j in range(start + 1, len(rows)):  # first pullback to the 9 EMA after the cross
         level = fast[j - 1]
-        _, high, low, _ = rows[j]
+        high, low = rows[j][1], rows[j][2]
         if (high >= level - NEAR) if sell else (low <= level + NEAR):
             setup["reached"], setup["entry"] = rows[j][0] - HOUR, level
             break
@@ -84,7 +107,7 @@ def message(s):
 def main():
     now = datetime.now(timezone.utc)
     events = news()
-    s = latest_setup(candles(), now)
+    s = latest_setup(candles(), now, events)
     sent = STATE.read_text().split() if STATE.exists() else []
 
     if events is None:
