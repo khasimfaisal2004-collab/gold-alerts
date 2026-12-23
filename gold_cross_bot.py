@@ -1,83 +1,88 @@
-"""Gold alerts from 1H candles: setup, estimated entry, stop loss and target."""
+"""Gold (XAUUSD) Top-Down 4H -> 2H -> 1H Line-Chart Break & Retest alerts."""
 import json, os, pathlib, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 
 STATE = pathlib.Path("last_signal.txt")
-SL = 15.0     # 150 pips
-TP = 30.0     # 300 pips
-NEAR = 1.0    # "close enough" to the entry line (10 pips)
-ENGULF_BARS = 2  # engulfing candle may be this many candles before or after the cross
+SL = 15.0        # 150 pips
+TP = 30.0        # 300 pips
+SWING_LEN = 2    # bars on each side to define a line-chart swing peak/valley
+ZONE_PAD = 2.0   # +/- $ buffer around broken 1H close level (grey box width)
 KENYA = timedelta(hours=3)
-HOUR = timedelta(hours=1)
+
+INTERVAL_DELTA = {
+    "1h": timedelta(hours=1),
+    "2h": timedelta(hours=2),
+    "4h": timedelta(hours=4),
+}
 
 def send(text):
     url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_TOKEN']}/sendMessage"
     data = urllib.parse.urlencode({"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text}).encode()
     urllib.request.urlopen(url, data, timeout=30).read()
 
-def ema(values, length):
-    k, out = 2 / (length + 1), [values[0]]
-    for v in values[1:]:
-        out.append(v * k + out[-1] * (1 - k))
-    return out
-
-def candles():
-    """(close time, high, low, close, open); the last one may still be forming."""
-    q = urllib.parse.urlencode({"symbol": "XAU/USD", "interval": "1h", "outputsize": 300,
-                                "timezone": "UTC", "order": "ASC", "apikey": os.environ["TWELVE_KEY"]})
+def candles(interval="1h", outputsize=200):
+    """Returns list of (close_time, high, low, close, open) in ascending UTC order."""
+    q = urllib.parse.urlencode({
+        "symbol": "XAU/USD",
+        "interval": interval,
+        "outputsize": outputsize,
+        "timezone": "UTC",
+        "order": "ASC",
+        "apikey": os.environ["TWELVE_KEY"],
+    })
     with urllib.request.urlopen("https://api.twelvedata.com/time_series?" + q, timeout=30) as r:
         data = json.load(r)
     if data.get("status") != "ok":
-        raise SystemExit("Data error: " + str(data.get("message")))
+        raise SystemExit(f"Data error ({interval}): " + str(data.get("message")))
+    step = INTERVAL_DELTA[interval]
     rows = []
     for c in data["values"]:
         opened = datetime.strptime(c["datetime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-        rows.append((opened + HOUR, float(c["high"]), float(c["low"]), float(c["close"]), float(c["open"])))
+        rows.append((opened + step, float(c["high"]), float(c["low"]), float(c["close"]), float(c["open"])))
     return rows
 
-def engulfing(prev, cur, sell):
-    """Strong candle in the setup direction: bigger body than the one before,
-    closing beyond that candle's low (sell) or high (buy)."""
-    high, low = prev[1], prev[2]
-    o, c = cur[4], cur[3]
-    bigger = abs(c - o) > abs(prev[3] - prev[4])
-    if sell:
-        return c < o and bigger and c < low
-    return c > o and bigger and c > high
+def find_swings(closes, length=SWING_LEN):
+    """Line-chart (close-only) swing highs and swing lows."""
+    highs, lows = [], []
+    for i in range(length, len(closes) - length):
+        window = closes[i - length : i + length + 1]
+        if closes[i] == max(window) and closes[i] > closes[i - 1]:
+            highs.append((i, closes[i]))
+        if closes[i] == min(window) and closes[i] < closes[i - 1]:
+            lows.append((i, closes[i]))
+    return highs, lows
 
-def news_blocks(releases, now, cross_time):
-    """On a news day: nothing before the release, and the cross must come after it."""
-    today = [t for t, _ in releases or [] if (t.astimezone(timezone.utc) + KENYA).date() == (now + KENYA).date()]
-    if not today:
-        return False
-    return any(t > now for t in today) or cross_time <= max(today)
+def latest_breakout(closed_rows, length=SWING_LEN):
+    """Returns the most recent close-based breakout: dict with dir ('BUY'/'SELL'), level, bar_idx, time."""
+    closes = [r[3] for r in closed_rows]
+    highs, lows = find_swings(closes, length)
+    if not highs and not lows:
+        return None
 
-def latest_setup(rows, now, releases):
-    closed = [r for r in rows if r[0] <= now]
-    closes = [r[3] for r in closed]
-    fast, slow = ema(closes, 9), ema(closes, 20)
-    for i in range(len(closed) - 1, 20, -1):  # newest cross
-        sell = fast[i] < slow[i]
-        if sell != (fast[i - 1] < slow[i - 1]):
-            break
-    else:
-        return None
-    if news_blocks(releases, now, closed[i][0]):
-        return None
-    near = [k for k in range(i - ENGULF_BARS, min(i + ENGULF_BARS + 1, len(closed)))
-            if engulfing(closed[k - 1], closed[k], sell)
-            and not news_blocks(releases, now, closed[k][0])]  # news days: it must come after the release too
-    if not near:
-        return None
-    start = i if near[0] <= i else near[0]  # candle where both conditions are met
-    setup = {"time": closed[start][0], "sell": sell, "entry": fast[-1], "reached": None, "now": rows[-1][3]}
-    for j in range(start + 1, len(rows)):  # first pullback to the 9 EMA after the cross
-        level = fast[j - 1]
-        high, low = rows[j][1], rows[j][2]
-        if (high >= level - NEAR) if sell else (low <= level + NEAR):
-            setup["reached"], setup["entry"] = rows[j][0] - HOUR, level
-            break
-    return setup
+    last_bo = None
+    hi_ptr, lo_ptr = 0, 0
+    active_hi, active_lo = None, None
+
+    for i in range(length * 2, len(closed_rows)):
+        # Only use swings that are fully confirmed before bar i
+        while hi_ptr < len(highs) and highs[hi_ptr][0] + length <= i:
+            active_hi = highs[hi_ptr][1]
+            hi_ptr += 1
+        while lo_ptr < len(lows) and lows[lo_ptr][0] + length <= i:
+            active_lo = lows[lo_ptr][1]
+            lo_ptr += 1
+
+        c = closes[i]
+        prev_c = closes[i - 1]
+
+        if active_hi is not None and prev_c <= active_hi and c > active_hi:
+            last_bo = {"dir": "BUY", "level": active_hi, "idx": i, "time": closed_rows[i][0]}
+            active_hi = None  # consume level so we don't re-trigger on the same high
+        elif active_lo is not None and prev_c >= active_lo and c < active_lo:
+            last_bo = {"dir": "SELL", "level": active_lo, "idx": i, "time": closed_rows[i][0]}
+            active_lo = None
+
+    return last_bo
 
 def news():
     """High-impact US releases this week; None if the calendar can't be read."""
@@ -94,23 +99,94 @@ def news():
 def listing(events):
     return "\n".join(f"{t.astimezone(timezone.utc) + KENYA:%H:%M} Kenya: {name}" for t, name in events)
 
+def news_blocks(releases, now, bo_time):
+    today = [t for t, _ in releases or [] if (t.astimezone(timezone.utc) + KENYA).date() == (now + KENYA).date()]
+    if not today:
+        return False
+    return any(t > now for t in today) or bo_time <= max(today)
+
+def detect_setup(now, releases):
+    rows_4h = candles("4h", 150)
+    rows_2h = candles("2h", 150)
+    rows_1h = candles("1h", 200)
+
+    c4 = [r for r in rows_4h if r[0] <= now]
+    c2 = [r for r in rows_2h if r[0] <= now]
+    c1 = [r for r in rows_1h if r[0] <= now]
+
+    # Step 1: 4H recent breakout sets the bias
+    bo4 = latest_breakout(c4)
+    if not bo4:
+        return None
+    bias = bo4["dir"]
+    opposite = "SELL" if bias == "BUY" else "BUY"
+
+    # Step 2: 2H recent breakout must be the opposing trap/sweep
+    bo2 = latest_breakout(c2)
+    if not bo2 or bo2["dir"] != opposite:
+        return None
+
+    # Step 3: 1H breakout in the 4H bias direction
+    bo1 = latest_breakout(c1)
+    if not bo1 or bo1["dir"] != bias:
+        return None
+
+    if news_blocks(releases, now, bo1["time"]):
+        return None
+
+    # Build the retest zone around the broken 1H line-chart level
+    zone_low = bo1["level"] - ZONE_PAD
+    zone_high = bo1["level"] + ZONE_PAD
+    entry = bo1["level"]
+
+    # Check if any 1H bar after the breakout has tapped back into the zone
+    reached = None
+    for j in range(bo1["idx"] + 1, len(rows_1h)):
+        high, low = rows_1h[j][1], rows_1h[j][2]
+        if low <= zone_high and high >= zone_low:
+            reached = rows_1h[j][0] - INTERVAL_DELTA["1h"]
+            break
+
+    return {
+        "dir": bias,
+        "bo4_level": bo4["level"],
+        "bo2_level": bo2["level"],
+        "zone_low": zone_low,
+        "zone_high": zone_high,
+        "entry": entry,
+        "time": bo1["time"],
+        "reached": reached,
+        "now": rows_1h[-1][3],
+    }
+
 def message(s):
-    side = "SELL" if s["sell"] else "BUY"
-    d = -1 if s["sell"] else 1
-    if s["reached"] is None:
-        title = f"{side} SETUP: WAIT FOR ENTRY"
-        when = f"Setup: {s['time'] + KENYA:%a %H:%M} Kenya"
-    else:
-        title = f"{side} SETUP: ENTRY REACHED"
-        when = f"Reached in the {s['reached'] + KENYA:%H:%M} candle (Kenya)"
+    side = s["dir"]
+    d = 1 if side == "BUY" else -1
     e = s["entry"]
-    return (f"XAUUSD\n{title}\nEntry about: {e:.2f}\nSL: {e - d * SL:.2f}\nTP: {e + d * TP:.2f}\n"
-            f"{when}\nPrice now: {s['now']:.2f}")
+    if s["reached"] is None:
+        title = f"{side} SETUP: WAIT FOR RETEST"
+        when = f"1H BO: {s['time'] + KENYA:%a %H:%M} Kenya"
+    else:
+        title = f"{side} SETUP: RETEST REACHED"
+        when = f"Tapped in the {s['reached'] + KENYA:%H:%M} candle (Kenya)"
+
+    return (
+        f"XAUUSD (4H->2H->1H Breaker)\n"
+        f"{title}\n"
+        f"4H BO ({side}): {s['bo4_level']:.2f}\n"
+        f"2H Trap: {s['bo2_level']:.2f}\n"
+        f"Zone: {s['zone_low']:.2f} - {s['zone_high']:.2f}\n"
+        f"Est. Entry: {e:.2f}\n"
+        f"SL: {e - d * SL:.2f} (150 pips)\n"
+        f"TP: {e + d * TP:.2f} (300 pips)\n"
+        f"{when}\n"
+        f"Price now: {s['now']:.2f}"
+    )
 
 def main():
     now = datetime.now(timezone.utc)
     events = news()
-    s = latest_setup(candles(), now, events)
+    s = detect_setup(now, events)
     sent = STATE.read_text().split() if STATE.exists() else []
 
     if events is None:
@@ -122,9 +198,9 @@ def main():
     key = None
     if s:
         key = s["time"].isoformat() + ("|entry" if s["reached"] else "|setup")
-    fresh = s is not None and now - (s["reached"] or s["time"]) < timedelta(hours=2)
+    fresh = s is not None and now - (s["reached"] or s["time"]) < timedelta(hours=3)
 
-    # heads-up about an hour before each release
+    # Heads-up about an hour before each high-impact US release
     soon = [e for e in events or [] if timedelta() < e[0] - now <= timedelta(minutes=65)]
     for e in soon:
         tag = "news|" + e[0].astimezone(timezone.utc).isoformat()
@@ -137,10 +213,10 @@ def main():
         today = [e for e in events or [] if (e[0].astimezone(timezone.utc) + KENYA).date() == (now + KENYA).date()]
         if events is not None:
             note = "\n\nHigh-impact US news today:\n" + (listing(today) or "None")
-        if s and (s["time"] + KENYA).date() == (now + KENYA).date():
+        if s:
             send("Gold status\n\n" + message(s) + note)
         else:
-            send("Gold status\n\nNo setup today." + note)
+            send("Gold status\n\nNo 4H->2H->1H setup active." + note)
             return
     elif fresh and key not in sent:
         send(message(s) + note)
