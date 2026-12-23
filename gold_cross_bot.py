@@ -53,6 +53,21 @@ def latest_setup(rows, now):
             break
     return setup
 
+def news():
+    """High-impact US releases this week; None if the calendar can't be read."""
+    req = urllib.request.Request("https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+                                 headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return [(datetime.fromisoformat(e["date"]), e["title"]) for e in json.load(r)
+                    if e["country"] == "USD" and e["impact"] == "High"]
+    except Exception as err:
+        print("News error:", err)
+        return None
+
+def listing(events):
+    return "\n".join(f"{t.astimezone(timezone.utc) + KENYA:%H:%M} Kenya: {name}" for t, name in events)
+
 def message(s):
     side = "SELL" if s["sell"] else "BUY"
     d = -1 if s["sell"] else 1
@@ -68,27 +83,46 @@ def message(s):
 
 def main():
     now = datetime.now(timezone.utc)
+    events = news()
     s = latest_setup(candles(), now)
     sent = STATE.read_text().split() if STATE.exists() else []
+
+    if events is None:
+        note = "\n\nNews check unavailable: look at a calendar"
+    else:
+        near = [e for e in events if -timedelta(minutes=30) <= e[0] - now <= timedelta(hours=4)]
+        note = "\n\nNEWS WARNING\n" + listing(near) if near else ""
 
     key = None
     if s:
         key = s["time"].isoformat() + ("|entry" if s["reached"] else "|setup")
     fresh = s is not None and now - (s["reached"] or s["time"]) < timedelta(hours=2)
 
+    # heads-up about an hour before each release
+    soon = [e for e in events or [] if timedelta() < e[0] - now <= timedelta(minutes=65)]
+    for e in soon:
+        tag = "news|" + e[0].astimezone(timezone.utc).isoformat()
+        if tag not in sent:
+            send("NEWS COMING\n" + listing([x for x in soon if x[0] == e[0]]) + "\nAvoid new entries around it.")
+            sent.append(tag)
+            STATE.write_text("\n".join(sent[-20:]))
+
     if os.environ.get("TEST") == "true":
+        today = [e for e in events or [] if (e[0].astimezone(timezone.utc) + KENYA).date() == (now + KENYA).date()]
+        if events is not None:
+            note = "\n\nHigh-impact US news today:\n" + (listing(today) or "None")
         if s and (s["time"] + KENYA).date() == (now + KENYA).date():
-            send("Gold status\n\n" + message(s))
+            send("Gold status\n\n" + message(s) + note)
         else:
-            send("Gold status\n\nNo setup today.")
+            send("Gold status\n\nNo setup today." + note)
             return
     elif fresh and key not in sent:
-        send(message(s))
+        send(message(s) + note)
     else:
         return
 
     if key not in sent:
-        STATE.write_text("\n".join((sent + [key])[-10:]))
+        STATE.write_text("\n".join((sent + [key])[-20:]))
 
 if __name__ == "__main__":
     main()
