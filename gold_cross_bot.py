@@ -36,11 +36,14 @@ def candles():
     return rows
 
 def engulfing(prev, cur, sell):
-    """Candle body swallows the opposite-coloured body before it."""
-    po, pc, o, c = prev[4], prev[3], cur[4], cur[3]
+    """Strong candle in the setup direction: bigger body than the one before,
+    closing beyond that candle's low (sell) or high (buy)."""
+    high, low = prev[1], prev[2]
+    o, c = cur[4], cur[3]
+    bigger = abs(c - o) > abs(prev[3] - prev[4])
     if sell:
-        return pc > po and c < o and o >= pc and c < po
-    return pc < po and c > o and o <= pc and c > po
+        return c < o and bigger and c < low
+    return c > o and bigger and c > high
 
 def news_blocks(releases, now, cross_time):
     """On a news day: nothing before the release, and the cross must come after it."""
