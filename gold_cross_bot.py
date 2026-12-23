@@ -70,8 +70,10 @@ def main():
     events = find_setups(hour, half)
     now = datetime.now(timezone.utc)
 
+    shown = None  # already included in the status message
     if os.environ.get("TEST") == "true":
         today = [e for e in events if (e[0] + KENYA).date() == (now + KENYA).date()]
+        shown = today[-1] if today else None
         send("Gold status\n\n" + (describe(today[-1], hour, half) if today
                                   else f"No setup today. Price {half[-1][1]:.2f}"))
 
@@ -79,7 +81,8 @@ def main():
     for event in events:
         stamp = event[0].isoformat()
         if stamp > last_sent and now - event[0] < timedelta(hours=2):
-            send("XAUUSD\n" + describe(event, hour, half))
+            if event != shown:
+                send("XAUUSD\n" + describe(event, hour, half))
             STATE.write_text(stamp)
             last_sent = stamp
 
